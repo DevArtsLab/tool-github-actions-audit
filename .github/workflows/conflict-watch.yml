@@ -1,0 +1,60 @@
+name: conflict-watch
+
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: conflict-watch-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  watch:
+    if: >-
+      (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Flag conflicting open PRs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          BASE="${BASE:-$(gh api "repos/$REPO" --jq .default_branch)}"
+
+          list_prs() {
+            gh pr list -R "$REPO" --state open --base "$BASE" --limit 200 \
+              --json number,mergeable,labels
+          }
+
+          gh label create merge-conflict -R "$REPO" --color d93f0b \
+            --description "PR conflicts with the default branch" --force
+
+          prs=$(list_prs)
+          if printf '%s' "$prs" | jq -e '[.[] | select(.mergeable == "UNKNOWN")] | length > 0' >/dev/null; then
+            sleep 20
+            prs=$(list_prs)
+          fi
+
+          printf '%s' "$prs" | jq -r '.[] | [.number, .mergeable, ([.labels[].name] | join(","))] | @tsv' \
+          | while IFS=$'\t' read -r number mergeable labels; do
+              labeled=false
+              case ",$labels," in *",merge-conflict,"*) labeled=true ;; esac
+              if [ "$mergeable" = "CONFLICTING" ] && [ "$labeled" = false ]; then
+                gh pr edit "$number" -R "$REPO" --add-label merge-conflict
+                gh pr comment "$number" -R "$REPO" \
+                  --body "This PR conflicts with \`$BASE\`. Rebase or merge $BASE into the branch to unblock it."
+              elif [ "$mergeable" = "MERGEABLE" ] && [ "$labeled" = true ]; then
+                gh pr edit "$number" -R "$REPO" --remove-label merge-conflict
+              fi
+            done
