@@ -1,0 +1,247 @@
+name: auto-merge-on-approve
+
+on:
+  pull_request_review:
+    types: [submitted]
+  check_run:
+    types: [completed]
+  workflow_run:
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  checks: read
+
+jobs:
+  resolve:
+    if: >-
+      vars.TRUSTED_APPROVERS != '' &&
+      (
+        (
+          github.event_name == 'pull_request_review' &&
+          github.event.review.state == 'approved' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        ) ||
+        (
+          github.event_name == 'check_run' &&
+          github.event.check_run.conclusion == 'success'
+        ) ||
+        (
+          github.event_name == 'workflow_run' &&
+          github.event.workflow_run.conclusion == 'success'
+        )
+      )
+    outputs:
+      prs: ${{ steps.approved.outputs.prs }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app_token
+        with:
+          app-id: ${{ vars.LAB_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.LAB_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Resolve approved PR
+        id: approved
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_TOKEN: ${{ steps.app_token.outputs.token }}
+          DISMISS_REVIEWERS: ${{ vars.AUTO_MERGE_DISMISS_REVIEWERS }}
+          APPROVERS: ${{ vars.TRUSTED_APPROVERS }}
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          EVENT_NAME: ${{ github.event_name }}
+          REVIEWER: ${{ github.event.review.user.login }}
+          REVIEW_PR: ${{ github.event.pull_request.number }}
+          REVIEW_SHA: ${{ github.event.review.commit_id }}
+          CHECK_PRS: ${{ toJSON(github.event.check_run.pull_requests) }}
+          WORKFLOW_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
+        run: |
+          load_pr() {
+            pr_json=$(gh pr view -R "$REPO" "$pr" --json state,headRefOid,isCrossRepository,reviewDecision,mergeStateStatus)
+            state=$(printf '%s' "$pr_json" | jq -r .state)
+            current_sha=$(printf '%s' "$pr_json" | jq -r .headRefOid)
+            cross_repo=$(printf '%s' "$pr_json" | jq -r .isCrossRepository)
+            review_decision=$(printf '%s' "$pr_json" | jq -r .reviewDecision)
+            merge_state=$(printf '%s' "$pr_json" | jq -r .mergeStateStatus)
+          }
+
+          echo "$APPROVERS" | jq -e 'type == "array"' >/dev/null || {
+            echo "TRUSTED_APPROVERS must be a JSON array of logins"
+            exit 1
+          }
+
+          approved_sha=""
+          if [ "$EVENT_NAME" = "pull_request_review" ]; then
+            echo "$APPROVERS" | jq -e --arg r "$REVIEWER" 'index($r)' >/dev/null || {
+              echo "$REVIEWER is not a trusted approver"
+              exit 0
+            }
+            candidates="$REVIEW_PR"
+            approved_sha="$REVIEW_SHA"
+            if [ -z "$approved_sha" ]; then
+              echo "Review payload has no commit id; refusing merge"
+              exit 0
+            fi
+          else
+            trigger_prs=$(printf '%s\n%s\n' "$CHECK_PRS" "$WORKFLOW_PRS" \
+              | jq -cs 'map(select(type == "array")) | add // []')
+            candidates=$(printf '%s' "$trigger_prs" | jq -r --arg repo "$REPO" --arg repo_id "$REPO_ID" \
+              '[.[] | select((.head.repo.id | tostring) == $repo_id or (.head.repo.full_name // "") == $repo) | .number] | unique | .[]')
+            if [ -z "$candidates" ]; then
+              echo "Completion event is not attached to a same-repo PR"
+              exit 0
+            fi
+          fi
+
+          resolved='[]'
+          for pr in $candidates; do
+            load_pr
+            if [ "$state" != "OPEN" ] || [ "$cross_repo" = "true" ]; then
+              echo "PR #$pr is not an open same-repo PR"
+              continue
+            fi
+
+            if [ "$EVENT_NAME" != "pull_request_review" ]; then
+              reviews=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate | jq -s add)
+              approved_sha=$(printf '%s' "$reviews" | jq -r --argjson approvers "$APPROVERS" \
+                '[.[] | select(.state == "APPROVED")
+                     | . as $review
+                     | select($approvers | index($review.user.login))]
+                 | sort_by(.submitted_at) | last | .commit_id // empty')
+              if [ -z "$approved_sha" ]; then
+                echo "PR #$pr has no trusted approval"
+                continue
+              fi
+            fi
+
+            if [ "$current_sha" != "$approved_sha" ]; then
+              echo "Approval covers $approved_sha but PR head is $current_sha; refusing merge"
+              continue
+            fi
+
+            if [ "$review_decision" != "APPROVED" ]; then
+              if printf '%s' "${DISMISS_REVIEWERS:-[]}" | jq -e 'type == "array"' >/dev/null \
+                && [ "${DISMISS_REVIEWERS:-[]}" != "[]" ]; then
+                reviews=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate | jq -s add)
+                stale_ids=$(printf '%s' "$reviews" | jq -r --argjson bots "$DISMISS_REVIEWERS" '
+                  [group_by(.user.login)[]
+                    | . as $g
+                    | select($bots | index($g[0].user.login) != null)
+                    | sort_by(.submitted_at)
+                    | select(last.state != "CHANGES_REQUESTED")
+                    | .[0:-1][]
+                    | select(.state == "CHANGES_REQUESTED")
+                    | .id] | .[]')
+                dismissed=0
+                for rid in $stale_ids; do
+                  if GH_TOKEN="$APP_TOKEN" gh api -X PUT \
+                      "repos/$REPO/pulls/$pr/reviews/$rid/dismissals" \
+                      -f message="Superseded by a newer review from the same reviewer" >/dev/null; then
+                    echo "Dismissed stale review $rid"
+                    dismissed=1
+                  else
+                    echo "Could not dismiss review $rid"
+                  fi
+                done
+                if [ "$dismissed" = 1 ]; then
+                  for _ in 1 2 3 4 5 6; do
+                    sleep 10
+                    load_pr
+                    [ "$review_decision" = "APPROVED" ] && break
+                  done
+                fi
+              fi
+            fi
+            if [ "$review_decision" != "APPROVED" ]; then
+              echo "PR #$pr review decision is $review_decision; waiting"
+              continue
+            fi
+
+            for _ in 1 2 3 4 5 6; do
+              case "$merge_state" in
+                CLEAN|UNSTABLE|HAS_HOOKS) break ;;
+              esac
+              sleep 10
+              load_pr
+              if [ "$current_sha" != "$approved_sha" ]; then
+                echo "PR #$pr head changed to $current_sha; refusing merge"
+                continue 2
+              fi
+            done
+            case "$merge_state" in
+              CLEAN|UNSTABLE|HAS_HOOKS) ;;
+              *)
+                echo "PR #$pr merge state is $merge_state; waiting for the next check completion"
+                continue
+                ;;
+            esac
+
+            resolved=$(printf '%s' "$resolved" | jq -c --arg pr "$pr" --arg sha "$approved_sha" \
+              '. + [{pr: ($pr | tonumber), approved_sha: $sha}]')
+          done
+
+          echo "prs=$resolved" >> "$GITHUB_OUTPUT"
+
+  merge:
+    needs: resolve
+    if: needs.resolve.outputs.prs != '' && needs.resolve.outputs.prs != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        item: ${{ fromJSON(needs.resolve.outputs.prs) }}
+    concurrency:
+      group: auto-merge-${{ github.repository }}-${{ matrix.item.pr }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app_token
+        with:
+          app-id: ${{ vars.LAB_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.LAB_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Merge approved PR
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          APPROVERS: ${{ vars.TRUSTED_APPROVERS }}
+          REPO: ${{ github.repository }}
+          PR: ${{ matrix.item.pr }}
+          APPROVED_SHA: ${{ matrix.item.approved_sha }}
+        run: |
+          echo "$APPROVERS" | jq -e 'type == "array"' >/dev/null || {
+            echo "TRUSTED_APPROVERS must be a JSON array of logins"
+            exit 1
+          }
+          reviews=$(gh api "repos/$REPO/pulls/$PR/reviews" --paginate | jq -s add)
+          latest_approved=$(printf '%s' "$reviews" | jq -r --argjson approvers "$APPROVERS" \
+            '[.[] | select(.state == "APPROVED")
+                 | . as $review
+                 | select($approvers | index($review.user.login))]
+             | sort_by(.submitted_at) | last | .commit_id // empty')
+          if [ "$latest_approved" != "$APPROVED_SHA" ]; then
+            echo "Current trusted approval covers ${latest_approved:-none}; refusing merge"
+            exit 0
+          fi
+          pr_json=$(gh pr view -R "$REPO" "$PR" --json state,headRefOid,reviewDecision)
+          state=$(printf '%s' "$pr_json" | jq -r .state)
+          current_sha=$(printf '%s' "$pr_json" | jq -r .headRefOid)
+          review_decision=$(printf '%s' "$pr_json" | jq -r .reviewDecision)
+          if [ "$state" != "OPEN" ]; then
+            echo "PR #$PR is $state; nothing to merge"
+            exit 0
+          fi
+          if [ "$review_decision" != "APPROVED" ]; then
+            echo "PR review decision is $review_decision; refusing merge"
+            exit 0
+          fi
+          if [ "$current_sha" != "$APPROVED_SHA" ]; then
+            echo "PR head changed to $current_sha; refusing merge"
+            exit 0
+          fi
+          gh pr merge -R "$REPO" "$PR" --squash --delete-branch --match-head-commit "$APPROVED_SHA"
