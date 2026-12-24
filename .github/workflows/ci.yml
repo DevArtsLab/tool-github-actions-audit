@@ -2,12 +2,65 @@ name: ci
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: echo "skills-only repo; no test suite"
+
+      - name: Node ecosystem
+        if: hashFiles('package.json') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          corepack enable
+          if [ -f pnpm-lock.yaml ]; then
+            pnpm install --frozen-lockfile
+          elif [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f yarn.lock ]; then
+            yarn install --frozen-lockfile
+          else
+            npm install
+          fi
+          node -e 'const s=require("./package.json").scripts||{};process.exit(Object.keys(s).length?0:1)' \
+            || { echo "no scripts; install only"; exit 0; }
+          if node -e 'process.exit(require("./package.json").scripts?.build?0:1)'; then
+            if [ -f pnpm-lock.yaml ]; then pnpm run build; else npm run build; fi
+          fi
+          if node -e 'const t=require("./package.json").scripts?.test||"";process.exit(t&&!/no test|echo/.test(t)?0:1)'; then
+            if [ -f pnpm-lock.yaml ]; then pnpm test --if-present; else npm test; fi
+          fi
+
+      - name: Python ecosystem
+        if: hashFiles('package.json') == '' && hashFiles('pyproject.toml') != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          pip install uv >/dev/null 2>&1 || true
+          if command -v uv >/dev/null 2>&1; then
+            uv venv .venv
+            uv pip install -e '.[dev]' -p .venv 2>/dev/null \
+              || uv pip install -e . -p .venv 2>/dev/null \
+              || uv pip install -r requirements.txt -p .venv 2>/dev/null \
+              || echo "no installable deps; continuing"
+          else
+            python3 -m venv .venv
+            .venv/bin/pip install -e . 2>/dev/null || true
+          fi
+          if [ -d tests ] || ls test_*.py >/dev/null 2>&1; then
+            if command -v uv >/dev/null 2>&1; then uv pip install pytest -p .venv; else .venv/bin/pip install pytest; fi
+            .venv/bin/python -m pytest -x -q
+          else
+            echo "no test suite; install only"
+          fi
+
+      - name: No code ecosystem
+        if: hashFiles('package.json') == '' && hashFiles('pyproject.toml') == ''
+        run: echo "docs/config repo; nothing to build"
