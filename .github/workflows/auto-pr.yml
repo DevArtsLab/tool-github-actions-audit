@@ -1,0 +1,111 @@
+name: auto-pr
+
+on:
+  push:
+    branches-ignore:
+      - "renovate/**"
+      - "dependabot/**"
+      - "factory/**"
+      - "fleet-sync/**"
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: auto-pr-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  open-pr:
+    if: github.ref_name != github.event.repository.default_branch && github.event.deleted != true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check automation-managed branch skips
+        id: automation_skip
+        env:
+          BRANCH: ${{ github.ref_name }}
+          SKIP_BRANCHES: ${{ vars.AUTO_PR_SKIP_BRANCHES }}
+        run: |
+          read -ra patterns <<< "$SKIP_BRANCHES"
+          matched=false
+          for pattern in "${patterns[@]}"; do
+            case "$BRANCH" in
+              $pattern) matched=true; break ;;
+            esac
+          done
+          echo "skip=$matched" >> "$GITHUB_OUTPUT"
+          if [ "$matched" = true ]; then
+            echo "$BRANCH matches AUTO_PR_SKIP_BRANCHES; skipping PR creation"
+          fi
+
+      - name: Find existing PR
+        id: existing_pr
+        if: steps.automation_skip.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          prs=$(gh pr list -R "$REPO" --base "$BASE" --head "$BRANCH" --state open --limit 100 --json number,isCrossRepository)
+          existing=$(printf '%s' "$prs" | jq -r '[.[] | select(.isCrossRepository == false) | .number][0] // empty')
+          echo "number=$existing" >> "$GITHUB_OUTPUT"
+          if [ -n "$existing" ]; then
+            echo "PR #$existing already open for $BRANCH"
+          fi
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app_token
+        if: steps.automation_skip.outputs.skip != 'true' && steps.existing_pr.outputs.number == ''
+        with:
+          app-id: ${{ vars.LAB_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.LAB_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: read
+          permission-pull-requests: write
+
+      - name: Open PR
+        if: steps.automation_skip.outputs.skip != 'true' && steps.existing_pr.outputs.number == ''
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+          BASE: ${{ github.event.repository.default_branch }}
+          TITLE: ${{ github.event.head_commit.message }}
+        run: |
+          urlencode() {
+            jq -rn --arg value "$1" '$value | @uri'
+          }
+
+          encoded_base=$(urlencode "$BASE")
+          encoded_branch=$(urlencode "$BRANCH")
+          branch_path="repos/$REPO/branches/$encoded_branch"
+          branch_error=$(mktemp)
+          if ! gh api "$branch_path" >/dev/null 2>"$branch_error"; then
+            if grep -q '(HTTP 404)' "$branch_error"; then
+              echo "Branch $BRANCH no longer exists; skipping PR creation"
+              exit 0
+            fi
+            cat "$branch_error" >&2
+            exit 1
+          fi
+
+          compare_path="repos/$REPO/compare/$encoded_base...$encoded_branch"
+          compare_error=$(mktemp)
+          if ! ahead_by=$(gh api "$compare_path" --jq .ahead_by 2>"$compare_error"); then
+            if grep -q '(HTTP 404)' "$compare_error"; then
+              recheck_error=$(mktemp)
+              if ! gh api "$branch_path" >/dev/null 2>"$recheck_error" && grep -q '(HTTP 404)' "$recheck_error"; then
+                echo "Branch $BRANCH was deleted during validation; skipping PR creation"
+                exit 0
+              fi
+            fi
+            cat "$compare_error" >&2
+            exit 1
+          fi
+
+          if [ "$ahead_by" = "0" ]; then
+            echo "No commits on $BRANCH ahead of $BASE; skipping PR creation"
+            exit 0
+          fi
+          gh pr create -R "$REPO" --base "$BASE" --head "$BRANCH" --title "${TITLE%%$'\n'*}" --body "Opened automatically for branch $BRANCH. Merges after approval."
