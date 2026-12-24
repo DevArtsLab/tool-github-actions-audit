@@ -61,7 +61,7 @@ jobs:
           WORKFLOW_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
           load_pr() {
-            pr_json=$(gh pr view -R "$REPO" "$pr" --json state,headRefOid,isCrossRepository,reviewDecision,mergeStateStatus)
+            pr_json=$(gh pr view -R "$REPO" "$pr" --json state,headRefOid,isCrossRepository,reviewDecision,mergeStateStatus,author,headRefName,title)
             state=$(printf '%s' "$pr_json" | jq -r .state)
             current_sha=$(printf '%s' "$pr_json" | jq -r .headRefOid)
             cross_repo=$(printf '%s' "$pr_json" | jq -r .isCrossRepository)
@@ -104,6 +104,27 @@ jobs:
               echo "PR #$pr is not an open same-repo PR"
               continue
             fi
+
+            author=$(printf '%s' "$pr_json" | jq -r .author.login)
+            head_branch=$(printf '%s' "$pr_json" | jq -r .headRefName)
+            title=$(printf '%s' "$pr_json" | jq -r .title)
+            case "$author" in
+              dependabot[bot]|renovate[bot])
+                major=0
+                case "$head_branch" in renovate/major*) major=1 ;; esac
+                if printf '%s' "$title" | grep -qiE '\bmajor\b'; then major=1; fi
+                if [ "$major" = 0 ]; then
+                  firsts=$(printf '%s' "$title" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | cut -d. -f1 | head -2)
+                  if [ "$(printf '%s' "$firsts" | sort -u | wc -l | tr -d ' ')" = "2" ]; then
+                    major=1
+                  fi
+                fi
+                if [ "$major" = 1 ]; then
+                  echo "PR #$pr is a major dependency update; waiting for human review"
+                  continue
+                fi
+                ;;
+            esac
 
             if [ "$EVENT_NAME" != "pull_request_review" ]; then
               reviews=$(gh api "repos/$REPO/pulls/$pr/reviews" --paginate | jq -s add)
