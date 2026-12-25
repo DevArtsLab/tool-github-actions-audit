@@ -1,66 +1,238 @@
 name: ci
 
-on:
-  push:
-    branches: [main, master]
-  pull_request:
+on: [push, pull_request]
 
 permissions:
   contents: read
 
 jobs:
   test:
+    if: >-
+      (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Detect ecosystems
+        id: detect
+        shell: bash
+        run: |
+          set -euo pipefail
+          if find . \( -name node_modules -o -name .venv -o -name .git \) -prune \
+              -o -name package.json -print -quit | grep -q .; then
+            echo "node=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "node=false" >> "$GITHUB_OUTPUT"
+          fi
+          if find . \( -name node_modules -o -name .venv -o -name .git \) -prune \
+              -o \( -name pyproject.toml -o -name 'requirements*.txt' -o -path '*/requirements/*.txt' \
+              -o -name 'test_*.py' -o -name '*_test.py' \) -print -quit | grep -q .; then
+            echo "python=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "python=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Node ecosystem
-        if: hashFiles('package.json') != ''
+        if: steps.detect.outputs.node == 'true'
         shell: bash
         run: |
           set -euo pipefail
           corepack enable
-          if [ -f pnpm-lock.yaml ]; then
-            pnpm install --frozen-lockfile
-          elif [ -f package-lock.json ]; then
-            npm ci
-          elif [ -f yarn.lock ]; then
-            yarn install --frozen-lockfile
-          else
-            npm install
-          fi
-          node -e 'const s=require("./package.json").scripts||{};process.exit(Object.keys(s).length?0:1)' \
-            || { echo "no scripts; install only"; exit 0; }
-          if node -e 'process.exit(require("./package.json").scripts?.build?0:1)'; then
-            if [ -f pnpm-lock.yaml ]; then pnpm run build; else npm run build; fi
-          fi
-          if node -e 'const t=require("./package.json").scripts?.test||"";process.exit(t&&!/no test|echo/.test(t)?0:1)'; then
-            if [ -f pnpm-lock.yaml ]; then pnpm test --if-present; else npm test; fi
-          fi
+
+          lockfile_runner() {
+            local d="$1"
+            while :; do
+              if [ -f "$d/pnpm-lock.yaml" ]; then echo pnpm; return; fi
+              if [ -f "$d/package-lock.json" ]; then echo npm; return; fi
+              if [ -f "$d/yarn.lock" ]; then echo yarn; return; fi
+              if [ "$d" = "." ]; then break; fi
+              d=$(dirname "$d")
+            done
+            echo npm
+          }
+
+          run_scripts() {
+            local runner="$1"
+            scripts=$(node -e 'console.log(Object.keys(require("./package.json").scripts||{}).join(" "))')
+            if [ -z "$scripts" ]; then
+              echo "no scripts; install only"
+              return
+            fi
+            build_script=$(printf '%s\n' $scripts | awk '/^build(:|$)/' | head -1)
+            test_script=$(printf '%s\n' $scripts | awk '/^test(:|$)/' | head -1)
+            [ -z "$build_script" ] || "$runner" run "$build_script"
+            [ -z "$test_script" ] || "$runner" run "$test_script"
+          }
+
+          match_glob() {
+            local s="$1" g="${2%/}" re="" i c
+            for ((i = 0; i < ${#g}; i++)); do
+              c=${g:i:1}
+              case "$c" in
+                '*')
+                  if [ "${g:i:2}" = '**' ]; then
+                    re+='.*'
+                    i=$((i + 1))
+                  else
+                    re+='[^/]*'
+                  fi
+                  ;;
+                '?') re+='[^/]' ;;
+                *) re+=$(printf '%s' "$c" | sed 's/[^a-zA-Z0-9_/]/\\&/') ;;
+              esac
+            done
+            [[ "$s" =~ ^$re$ ]]
+          }
+
+          workspace_globs() {
+            local root="$1"
+            if [ -f "$root/pnpm-workspace.yaml" ]; then
+              sed -n '/^packages:[[:space:]]*$/,/^[[:alnum:]_]/p' "$root/pnpm-workspace.yaml" \
+                | sed -n 's/^[[:space:]]*-[[:space:]]*//p' \
+                | sed 's/[[:space:]]*$//' | tr -d "'\""
+            elif [ -f "$root/package.json" ]; then
+              jq -r '((.workspaces // []) | if type == "object" then .packages // [] else . end)[]' \
+                "$root/package.json" 2>/dev/null || true
+            fi
+          }
+
+          deferred=""
+          while IFS= read -r manifest; do
+            dir=$(dirname "$manifest")
+            covered=0
+            if [ ! -f "$dir/pnpm-lock.yaml" ] && [ ! -f "$dir/package-lock.json" ] \
+                && [ ! -f "$dir/yarn.lock" ]; then
+              parent="$dir"
+              while [ "$parent" != "." ]; do
+                parent=$(dirname "$parent")
+                globs=$(workspace_globs "$parent")
+                if [ -n "$globs" ]; then
+                  rel=${dir#"$parent"/}
+                  while IFS= read -r g; do
+                    [ -n "$g" ] || continue
+                    if match_glob "$rel" "$g"; then
+                      covered=1
+                      break
+                    fi
+                  done <<< "$globs"
+                  if [ "$covered" = 1 ]; then break; fi
+                fi
+              done
+            fi
+            if [ "$covered" = 1 ]; then
+              echo "::notice::deferring $dir; installed by workspace root"
+              deferred="$deferred$manifest"$'\n'
+              continue
+            fi
+            echo "::group::$dir"
+            (
+              cd "$dir"
+              if [ -f pnpm-lock.yaml ]; then
+                pnpm install --frozen-lockfile
+              elif [ -f package-lock.json ]; then
+                npm ci
+              elif [ -f yarn.lock ]; then
+                yarn install --frozen-lockfile
+              else
+                npm install
+              fi
+              if [ -f pnpm-lock.yaml ]; then runner=pnpm
+              elif [ -f yarn.lock ]; then runner=yarn
+              else runner=npm; fi
+              run_scripts "$runner"
+            )
+            echo "::endgroup::"
+          done < <(find . \( -name node_modules -o -name .venv -o -name .git \) -prune \
+              -o -name package.json -print | sort)
+
+          while IFS= read -r manifest; do
+            [ -n "$manifest" ] || continue
+            dir=$(dirname "$manifest")
+            runner=$(lockfile_runner "$dir")
+            echo "::group::$dir"
+            (
+              cd "$dir"
+              run_scripts "$runner"
+            )
+            echo "::endgroup::"
+          done <<< "$deferred"
 
       - name: Python ecosystem
-        if: hashFiles('package.json') == '' && hashFiles('pyproject.toml') != ''
+        if: steps.detect.outputs.python == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          pip install uv >/dev/null 2>&1 || true
-          if command -v uv >/dev/null 2>&1; then
-            uv venv .venv
-            uv pip install -e '.[dev]' -p .venv 2>/dev/null \
-              || uv pip install -e . -p .venv 2>/dev/null \
-              || uv pip install -r requirements.txt -p .venv 2>/dev/null \
-              || echo "no installable deps; continuing"
-          else
-            python3 -m venv .venv
-            .venv/bin/pip install -e . 2>/dev/null || true
-          fi
-          if [ -d tests ] || ls test_*.py >/dev/null 2>&1; then
-            if command -v uv >/dev/null 2>&1; then uv pip install pytest -p .venv; else .venv/bin/pip install pytest; fi
-            .venv/bin/python -m pytest -x -q
-          else
-            echo "no test suite; install only"
-          fi
+          pip install uv
+          while IFS= read -r dir; do
+            [ -n "$dir" ] || dir=.
+            echo "::group::$dir"
+            (
+              cd "$dir"
+              if [ -f pyproject.toml ] && [ -f uv.lock ]; then
+                uv sync --locked
+              elif [ -f pyproject.toml ] || compgen -G 'requirements*.txt' >/dev/null || [ -d requirements ]; then
+                uv venv .venv
+                if [ -f pyproject.toml ] && grep -q '^\[project\]' pyproject.toml; then
+                  uv pip install -e . --python .venv
+                fi
+                if compgen -G 'requirements*.txt' >/dev/null || [ -d requirements ]; then
+                  for req in requirements*.txt requirements/*.txt; do
+                    [ -f "$req" ] || continue
+                    uv pip install -r "$req" --python .venv
+                  done
+                fi
+              fi
+              if find . \( -name .venv -o -name node_modules \) -prune \
+                  -o \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit | grep -q .; then
+                [ -d .venv ] || uv venv .venv
+                uv pip install pytest --python .venv
+                ignore_args=""
+                while IFS= read -r nested; do
+                  nd=$(dirname "$nested")
+                  [ "$nd" = "." ] || ignore_args="$ignore_args --ignore=$nd"
+                done < <(find . \( -name .venv -o -name node_modules \) -prune \
+                    -o \( -name pyproject.toml -o -name 'requirements*.txt' \) -print)
+                rc=0
+                .venv/bin/python -m pytest -x -q $ignore_args || rc=$?
+                if [ "$rc" -eq 5 ]; then
+                  echo "no tests collected; install only"
+                elif [ "$rc" -ne 0 ]; then
+                  exit "$rc"
+                fi
+              else
+                echo "no test suite; install only"
+              fi
+            )
+            echo "::endgroup::"
+          done < <(
+            {
+              find . \( -name node_modules -o -name .venv -o -name .git \) -prune \
+                -o \( -name pyproject.toml -o -name 'requirements*.txt' -o -path '*/requirements/*.txt' \) -print \
+                | sed -e 's|/[^/]*$||' -e 's|/requirements$||'
+              find . \( -name node_modules -o -name .venv -o -name .git \) -prune \
+                -o \( -name 'test_*.py' -o -name '*_test.py' \) -print \
+                | while IFS= read -r f; do
+                    d=${f%/*}
+                    while [ "$d" != "." ]; do
+                      if [ -f "$d/pyproject.toml" ] \
+                          || compgen -G "$d/requirements*.txt" >/dev/null; then
+                        break
+                      fi
+                      d=${d%/*}
+                    done
+                    printf '%s\n' "$d"
+                  done
+            } | sort -u)
 
       - name: No code ecosystem
-        if: hashFiles('package.json') == '' && hashFiles('pyproject.toml') == ''
-        run: echo "docs/config repo; nothing to build"
+        if: steps.detect.outputs.node == 'false' && steps.detect.outputs.python == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .github/ci-allow-no-ecosystem ]; then
+            echo "explicitly allowlisted; nothing to build"
+          else
+            echo "::error::no supported manifest or test suite found; for docs/config repos add an empty .github/ci-allow-no-ecosystem file"
+            exit 1
+          fi
