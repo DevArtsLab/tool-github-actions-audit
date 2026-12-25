@@ -1,0 +1,192 @@
+name: fleet-sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Open rollout PRs; unchecked audits only"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app_token
+        with:
+          app-id: ${{ vars.LAB_AUTOMATION_APP_ID }}
+          private-key: ${{ secrets.LAB_AUTOMATION_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Audit or roll out automation files
+        env:
+          GH_TOKEN: ${{ steps.app_token.outputs.token }}
+          ORG: ${{ github.repository_owner }}
+          APPLY: ${{ inputs.apply }}
+          OWNER: ${{ vars.FLEET_OWNER }}
+          RUN_NUMBER: ${{ github.run_number }}
+          SKILL_DIR: skills/devartslab-pr-automation
+        run: |
+          set -euo pipefail
+
+          target_path() {
+            case "$1" in
+              workflows/*.yml|scripts/*) echo ".github/$1" ;;
+              *) echo "$1" ;;
+            esac
+          }
+
+          remote_exists() {
+            local resp status
+            resp=$(gh api -i "repos/$ORG/$1/contents/$2" 2>&1) || true
+            status=$(printf '%s' "$resp" \
+              | grep -oE 'HTTP/[0-9.]+ [0-9]{3}' | head -1 | grep -oE '[0-9]{3}' || true)
+            case "$status" in
+              2*) return 0 ;;
+              404) return 1 ;;
+              *)
+                echo "ERROR lookup $1:$2 returned HTTP ${status:-none}" >&2
+                return 2
+                ;;
+            esac
+          }
+
+          files=(
+            workflows/auto-pr.yml
+            workflows/auto-merge-on-approve.yml
+            workflows/ci.yml
+            workflows/conflict-watch.yml
+            scripts/classify-dep-pr.sh
+          )
+
+          repos=$(gh api --paginate installation/repositories \
+            --jq '.repositories[] | select(.owner.login == env.ORG) | select(.fork | not) | select(.archived | not) | .name')
+          if [ -f .github/fleet-exclude.txt ]; then
+            repos=$(printf '%s\n' "$repos" \
+              | grep -vxF -f <(grep -vE '^[[:space:]]*(#|$)' .github/fleet-exclude.txt) || true)
+          fi
+
+          for repo in $repos; do
+          (
+            set -euo pipefail
+            missing=()
+            lookup_failed=0
+            for f in "${files[@]}"; do
+              if remote_exists "$repo" "$(target_path "$f")"; then rc=0; else rc=$?; fi
+              case $rc in
+                0) ;;
+                1) missing+=("$f") ;;
+                *) lookup_failed=1; break ;;
+              esac
+            done
+            if [ "$lookup_failed" = 0 ]; then
+              has_codeowners=0
+              for p in .github/CODEOWNERS CODEOWNERS docs/CODEOWNERS; do
+                if remote_exists "$repo" "$p"; then rc=0; else rc=$?; fi
+                case $rc in
+                  0) has_codeowners=1; break ;;
+                  1) ;;
+                  *) lookup_failed=1; break ;;
+                esac
+              done
+              [ "$has_codeowners" = 1 ] || missing+=(".github/CODEOWNERS")
+            fi
+            if [ "$lookup_failed" = 0 ]; then
+              if remote_exists "$repo" ".github/ci-allow-no-ecosystem"; then sentinel_rc=0; else sentinel_rc=$?; fi
+              case $sentinel_rc in
+                0) ;;
+                1)
+                  def_branch=$(gh api "repos/$ORG/$repo" --jq .default_branch) || lookup_failed=1
+                  tree_paths=""
+                  if [ "$lookup_failed" = 0 ]; then
+                    tree_json=$(gh api "repos/$ORG/$repo/git/trees/$def_branch?recursive=1") || lookup_failed=1
+                    if [ "$lookup_failed" = 0 ]; then
+                      if [ "$(printf '%s' "$tree_json" | jq -r .truncated)" = "true" ]; then
+                        echo "NOTE  $repo: tree truncated; skipping sentinel decision"
+                        lookup_failed=1
+                      else
+                        tree_paths=$(printf '%s' "$tree_json" | jq -r '.tree[].path')
+                      fi
+                    fi
+                  fi
+                  if [ "$lookup_failed" = 0 ] \
+                      && ! printf '%s\n' "$tree_paths" \
+                      | grep -vE '(^|/)(node_modules|\.venv)/' \
+                      | grep -qE '(^|/)(package\.json|pyproject\.toml|requirements[^/]*\.txt|test_[^/]*\.py|[^/]*_test\.py)$'; then
+                    if printf '%s\n' "$tree_paths" \
+                        | grep -vE '(^|/)(node_modules|\.venv)/' \
+                        | grep -qE '(^|/)(go\.mod|Cargo\.toml|Gemfile|composer\.json|pom\.xml|[^/]*\.gradle(\.kts)?|Pipfile|[^/]*\.csproj|[^/]*\.sln|mix\.exs|deno\.jsonc?|pubspec\.yaml|Package\.swift)$'; then
+                      echo "NOTE  $repo: unsupported ecosystem, no sentinel; gate stays red until ci.yml learns it"
+                    else
+                      missing+=(".github/ci-allow-no-ecosystem")
+                    fi
+                  fi
+                  ;;
+                *) lookup_failed=1 ;;
+              esac
+            fi
+            if [ "$lookup_failed" = 1 ]; then
+              echo "ERROR $repo: content lookup failed; skipping"
+              exit 0
+            fi
+
+            if [ "${#missing[@]}" -eq 0 ]; then
+              echo "PASS  $repo"
+            else
+              echo "MISS  $repo: ${missing[*]}"
+              [ "$APPLY" = "true" ] || exit 0
+
+              def=$(gh api "repos/$ORG/$repo" --jq .default_branch)
+              base_sha=$(gh api "repos/$ORG/$repo/git/refs/heads/$def" --jq .object.sha)
+              branch="fleet-sync/$RUN_NUMBER"
+              if gh api "repos/$ORG/$repo/git/refs/heads/$branch" >/dev/null 2>&1; then
+                gh api -X PATCH "repos/$ORG/$repo/git/refs/heads/$branch" -f sha="$base_sha" -F force=true >/dev/null
+              else
+                gh api -X POST "repos/$ORG/$repo/git/refs" -f ref="refs/heads/$branch" -f sha="$base_sha" >/dev/null
+              fi
+
+              for f in "${missing[@]}"; do
+                dest=$(target_path "$f")
+                if [ "$f" = ".github/CODEOWNERS" ]; then
+                  content=$(printf '/.github/workflows/ @%s\n/.github/scripts/ @%s\n/.github/ci-allow-no-ecosystem @%s\n' \
+                    "${OWNER:?set FLEET_OWNER repo variable}" "$OWNER" "$OWNER")
+                elif [ "$f" = ".github/ci-allow-no-ecosystem" ]; then
+                  content=""
+                else
+                  content=$(cat "$SKILL_DIR/$f")
+                fi
+                gh api -X PUT "repos/$ORG/$repo/contents/$dest" \
+                  -f message="fleet-sync: add $dest" \
+                  -f branch="$branch" \
+                  -f content="$(printf '%s' "$content" | base64)" >/dev/null
+              done
+
+              existing_pr=$(gh pr list -R "$ORG/$repo" --base "$def" \
+                --head "$ORG:$branch" --state open --limit 1 \
+                --json number --jq '.[0].number // empty' || true)
+              if [ -n "$existing_pr" ]; then
+                echo "PR    $repo <- $branch (existing #$existing_pr)"
+              elif gh pr create -R "$ORG/$repo" --base "$def" --head "$branch" \
+                --title "fleet-sync: install PR automation" \
+                --body "Installs missing automation files from agent-skills $SKILL_DIR: ${missing[*]}"; then
+                echo "PR    $repo <- $branch"
+              else
+                echo "WARN  $repo: PR creation failed; continuing"
+              fi
+            fi
+
+            if [ "$APPLY" = "true" ] \
+                && ! gh variable set AUTO_MERGE_DISMISS_REVIEWERS \
+                -R "$ORG/$repo" --body '["devin-ai-integration[bot]"]' >/dev/null 2>&1; then
+              echo "WARN  $repo: could not set AUTO_MERGE_DISMISS_REVIEWERS (app needs Variables: write, or set manually)"
+            fi
+          ) || echo "WARN  $repo: sync failed; continuing"
+          done

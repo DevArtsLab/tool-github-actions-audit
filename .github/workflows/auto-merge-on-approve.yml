@@ -36,6 +36,10 @@ jobs:
       prs: ${{ steps.approved.outputs.prs }}
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app_token
         with:
@@ -61,7 +65,7 @@ jobs:
           WORKFLOW_PRS: ${{ toJSON(github.event.workflow_run.pull_requests) }}
         run: |
           load_pr() {
-            pr_json=$(gh pr view -R "$REPO" "$pr" --json state,headRefOid,isCrossRepository,reviewDecision,mergeStateStatus,author,headRefName,title)
+            pr_json=$(gh pr view -R "$REPO" "$pr" --json state,headRefOid,isCrossRepository,reviewDecision,mergeStateStatus,author,headRefName,title,body,labels)
             state=$(printf '%s' "$pr_json" | jq -r .state)
             current_sha=$(printf '%s' "$pr_json" | jq -r .headRefOid)
             cross_repo=$(printf '%s' "$pr_json" | jq -r .isCrossRepository)
@@ -108,21 +112,37 @@ jobs:
             author=$(printf '%s' "$pr_json" | jq -r .author.login)
             head_branch=$(printf '%s' "$pr_json" | jq -r .headRefName)
             title=$(printf '%s' "$pr_json" | jq -r .title)
-            case "$author" in
-              dependabot[bot]|renovate[bot])
-                major=0
-                case "$head_branch" in renovate/major*) major=1 ;; esac
-                if printf '%s' "$title" | grep -qiE '\bmajor\b'; then major=1; fi
-                if [ "$major" = 0 ]; then
-                  firsts=$(printf '%s' "$title" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | cut -d. -f1 | head -2)
-                  if [ "$(printf '%s' "$firsts" | sort -u | wc -l | tr -d ' ')" = "2" ]; then
-                    major=1
-                  fi
-                fi
-                if [ "$major" = 1 ]; then
-                  echo "PR #$pr is a major dependency update; waiting for human review"
-                  continue
-                fi
+            body=$(printf '%s' "$pr_json" | jq -r '.body // ""')
+            labels=$(printf '%s' "$pr_json" | jq -r '[.labels[].name] | join("\n")')
+            if ! files=$(gh api "repos/$REPO/pulls/$pr/files" --paginate --jq '.[].filename' 2>/dev/null); then
+              echo "PR #$pr: file list lookup failed; cannot classify, holding"
+              continue
+            fi
+
+            classifier="$GITHUB_WORKSPACE/.github/scripts/classify-dep-pr.sh"
+            if [ ! -f "$classifier" ]; then
+              echo "PR #$pr: classify-dep-pr.sh is missing on the default branch; holding"
+              continue
+            fi
+            if ! verdict=$(REPO="$REPO" PR="$pr" TITLE="$title" BODY="$body" \
+                LABELS="$labels" HEAD_BRANCH="$head_branch" FILES="$files" \
+                bash "$classifier"); then
+              echo "PR #$pr: dependency classification failed; holding"
+              continue
+            fi
+            case "$verdict" in
+              dep-major)
+                echo "PR #$pr is a major dependency update; waiting for human review"
+                continue
+                ;;
+              dep-hold)
+                echo "PR #$pr dependency update is not provably non-major; waiting for human review"
+                continue
+                ;;
+              dep|not-dep) ;;
+              *)
+                echo "PR #$pr: unexpected classification '$verdict'; holding"
+                continue
                 ;;
             esac
 
@@ -219,6 +239,10 @@ jobs:
       cancel-in-progress: false
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app_token
         with:
@@ -249,7 +273,7 @@ jobs:
             echo "Current trusted approval covers ${latest_approved:-none}; refusing merge"
             exit 0
           fi
-          pr_json=$(gh pr view -R "$REPO" "$PR" --json state,headRefOid,reviewDecision)
+          pr_json=$(gh pr view -R "$REPO" "$PR" --json state,headRefOid,reviewDecision,title,body,labels,headRefName)
           state=$(printf '%s' "$pr_json" | jq -r .state)
           current_sha=$(printf '%s' "$pr_json" | jq -r .headRefOid)
           review_decision=$(printf '%s' "$pr_json" | jq -r .reviewDecision)
@@ -265,4 +289,39 @@ jobs:
             echo "PR head changed to $current_sha; refusing merge"
             exit 0
           fi
+
+          title=$(printf '%s' "$pr_json" | jq -r .title)
+          body=$(printf '%s' "$pr_json" | jq -r '.body // ""')
+          head_branch=$(printf '%s' "$pr_json" | jq -r .headRefName)
+          labels=$(printf '%s' "$pr_json" | jq -r '[.labels[].name] | join("\n")')
+          if ! files=$(gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[].filename' 2>/dev/null); then
+            echo "file list lookup failed; cannot classify, holding"
+            exit 0
+          fi
+          classifier="$GITHUB_WORKSPACE/.github/scripts/classify-dep-pr.sh"
+          if [ ! -f "$classifier" ]; then
+            echo "classify-dep-pr.sh is missing on the default branch; refusing merge"
+            exit 0
+          fi
+          if ! verdict=$(REPO="$REPO" PR="$PR" TITLE="$title" BODY="$body" \
+              LABELS="$labels" HEAD_BRANCH="$head_branch" FILES="$files" \
+              bash "$classifier"); then
+            echo "dependency classification failed; refusing merge"
+            exit 0
+          fi
+          case "$verdict" in
+            dep-major)
+              echo "PR #$PR is a major dependency update; refusing merge until a human merges it"
+              exit 0
+              ;;
+            dep-hold)
+              echo "PR #$PR dependency update is not provably non-major; refusing merge"
+              exit 0
+              ;;
+            dep|not-dep) ;;
+            *)
+              echo "unexpected classification '$verdict'; refusing merge"
+              exit 0
+              ;;
+          esac
           gh pr merge -R "$REPO" "$PR" --squash --delete-branch --match-head-commit "$APPROVED_SHA"
