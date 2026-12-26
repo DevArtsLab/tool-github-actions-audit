@@ -164,24 +164,29 @@ jobs:
         run: |
           set -euo pipefail
           pip install uv
+          allow_unlocked_pyproject=false
+          if [ -f .github/ci-allow-unlocked-pyproject ]; then allow_unlocked_pyproject=true; fi
           while IFS= read -r dir; do
             [ -n "$dir" ] || dir=.
             echo "::group::$dir"
             (
               cd "$dir"
+              unlocked=$allow_unlocked_pyproject
+              if [ "$unlocked" = false ] && [ -f .github/ci-allow-unlocked-pyproject ]; then unlocked=true; fi
               if [ -f pyproject.toml ] && [ -f uv.lock ]; then
                 uv sync --locked
-              elif [ -f pyproject.toml ] || compgen -G 'requirements*.txt' >/dev/null || [ -d requirements ]; then
+              elif [ -f pyproject.toml ] && grep -Eq '^[[:space:]]*\[[[:space:]]*project[[:space:]]*\]' pyproject.toml \
+                  && [ "$unlocked" = false ]; then
+                echo "::error::pyproject.toml without uv.lock; commit a lockfile or add an empty .github/ci-allow-unlocked-pyproject to opt out"
+                exit 1
+              elif compgen -G 'requirements*.txt' >/dev/null || [ -d requirements ]; then
                 uv venv .venv
-                if [ -f pyproject.toml ] && grep -q '^\[project\]' pyproject.toml; then
-                  uv pip install -e . --python .venv
-                fi
-                if compgen -G 'requirements*.txt' >/dev/null || [ -d requirements ]; then
-                  for req in requirements*.txt requirements/*.txt; do
-                    [ -f "$req" ] || continue
-                    uv pip install -r "$req" --python .venv
-                  done
-                fi
+                for req in requirements*.txt requirements/*.txt; do
+                  [ -f "$req" ] || continue
+                  uv pip install -r "$req" --python .venv
+                done
+              elif [ -f pyproject.toml ]; then
+                echo "::notice::$dir: pyproject.toml without uv.lock or requirements files; no dependencies installed"
               fi
               if find . \( -name .venv -o -name node_modules \) -prune \
                   -o \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit | grep -q .; then
