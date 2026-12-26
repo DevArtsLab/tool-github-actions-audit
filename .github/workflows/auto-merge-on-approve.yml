@@ -9,13 +9,13 @@ on:
     types: [completed]
     workflows: [ci]
 
-permissions:
-  contents: read
-  pull-requests: read
-  checks: read
+permissions: {}
 
 jobs:
   resolve:
+    permissions:
+      contents: read
+      pull-requests: read
     if: >-
       (vars.TRUSTED_APPROVERS != '' || vars.REQUIRED_APPROVING_REVIEW_COUNT == '0') &&
       (
@@ -254,6 +254,8 @@ jobs:
           echo "prs=$resolved" >> "$GITHUB_OUTPUT"
 
   merge:
+    permissions:
+      contents: read
     needs: resolve
     if: needs.resolve.outputs.prs != '' && needs.resolve.outputs.prs != '[]'
     strategy:
