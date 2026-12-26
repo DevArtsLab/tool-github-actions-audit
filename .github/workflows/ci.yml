@@ -39,6 +39,8 @@ jobs:
         run: |
           set -euo pipefail
           corepack enable
+          allow_scripts=false
+          if [ -f .github/ci-allow-install-scripts ]; then allow_scripts=true; fi
 
           lockfile_runner() {
             local d="$1"
@@ -128,14 +130,32 @@ jobs:
             echo "::group::$dir"
             (
               cd "$dir"
-              if [ -f pnpm-lock.yaml ]; then
-                pnpm install --frozen-lockfile
-              elif [ -f package-lock.json ]; then
-                npm ci
-              elif [ -f yarn.lock ]; then
-                yarn install --frozen-lockfile
+              allow_dir=$allow_scripts
+              if [ "$allow_dir" = false ] && [ -f .github/ci-allow-install-scripts ]; then allow_dir=true; fi
+              if [ "$allow_dir" = true ]; then
+                echo "::notice::$dir: dependency lifecycle scripts enabled by .github/ci-allow-install-scripts"
+                if [ -f pnpm-lock.yaml ]; then
+                  pnpm install --frozen-lockfile # NOSONAR: lifecycle scripts opted in via .github/ci-allow-install-scripts
+                elif [ -f package-lock.json ]; then
+                  npm ci # NOSONAR: lifecycle scripts opted in via .github/ci-allow-install-scripts
+                elif [ -f yarn.lock ]; then
+                  yarn install --frozen-lockfile # NOSONAR: lifecycle scripts opted in via .github/ci-allow-install-scripts
+                else
+                  echo "::error::$dir: package.json without a lockfile; commit pnpm-lock.yaml, package-lock.json, or yarn.lock"
+                  exit 1
+                fi
               else
-                npm install
+                echo "::notice::$dir: dependency lifecycle scripts skipped; add an empty .github/ci-allow-install-scripts to run them"
+                if [ -f pnpm-lock.yaml ]; then
+                  pnpm install --frozen-lockfile --ignore-scripts
+                elif [ -f package-lock.json ]; then
+                  npm ci --ignore-scripts
+                elif [ -f yarn.lock ]; then
+                  yarn install --frozen-lockfile --ignore-scripts
+                else
+                  echo "::error::$dir: package.json without a lockfile; commit pnpm-lock.yaml, package-lock.json, or yarn.lock"
+                  exit 1
+                fi
               fi
               if [ -f pnpm-lock.yaml ]; then runner=pnpm
               elif [ -f yarn.lock ]; then runner=yarn
@@ -163,9 +183,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          pip install uv
+          pip install --only-binary=:all: 'uv==0.14.0'
           allow_unlocked_pyproject=false
           if [ -f .github/ci-allow-unlocked-pyproject ]; then allow_unlocked_pyproject=true; fi
+          allow_source_builds=false
+          if [ -f .github/ci-allow-source-builds ]; then allow_source_builds=true; fi
           while IFS= read -r dir; do
             [ -n "$dir" ] || dir=.
             echo "::group::$dir"
@@ -173,8 +195,19 @@ jobs:
               cd "$dir"
               unlocked=$allow_unlocked_pyproject
               if [ "$unlocked" = false ] && [ -f .github/ci-allow-unlocked-pyproject ]; then unlocked=true; fi
+              source_builds=false
+              if [ "$allow_source_builds" = true ] || [ -f .github/ci-allow-source-builds ]; then
+                source_builds=true
+                echo "::notice::$dir: source builds allowed by .github/ci-allow-source-builds"
+              fi
+              binflag=--only-binary=:all:
+              if [ "$source_builds" = true ]; then binflag=; fi
               if [ -f pyproject.toml ] && [ -f uv.lock ]; then
-                uv sync --locked
+                if [ "$source_builds" = true ]; then
+                  uv sync --locked # NOSONAR: source builds opted in via .github/ci-allow-source-builds
+                else
+                  uv sync --locked --no-build
+                fi
               elif [ -f pyproject.toml ] && grep -Eq '^[[:space:]]*\[[[:space:]]*project[[:space:]]*\]' pyproject.toml \
                   && [ "$unlocked" = false ]; then
                 echo "::error::pyproject.toml without uv.lock; commit a lockfile or add an empty .github/ci-allow-unlocked-pyproject to opt out"
@@ -183,7 +216,7 @@ jobs:
                 uv venv .venv
                 for req in requirements*.txt requirements/*.txt; do
                   [ -f "$req" ] || continue
-                  uv pip install -r "$req" --python .venv
+                  uv pip install -r "$req" --python .venv $binflag
                 done
               elif [ -f pyproject.toml ]; then
                 echo "::notice::$dir: pyproject.toml without uv.lock or requirements files; no dependencies installed"
@@ -191,7 +224,7 @@ jobs:
               if find . \( -name .venv -o -name node_modules \) -prune \
                   -o \( -name 'test_*.py' -o -name '*_test.py' \) -print -quit | grep -q .; then
                 [ -d .venv ] || uv venv .venv
-                uv pip install pytest --python .venv
+                uv pip install 'pytest==9.2.0' --python .venv --only-binary :all:
                 ignore_args=""
                 while IFS= read -r nested; do
                   nd=$(dirname "$nested")
