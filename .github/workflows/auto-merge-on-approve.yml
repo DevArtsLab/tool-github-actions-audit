@@ -35,11 +35,34 @@ jobs:
       )
     outputs:
       prs: ${{ steps.approved.outputs.prs }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
+      - name: Fetch trusted dependency classifier
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          encoded_branch=$(jq -rn --arg v "$DEFAULT_BRANCH" '$v | @uri')
+          metadata=$(gh api "repos/$REPO/contents/.github/scripts/classify-dep-pr.sh?ref=$encoded_branch")
+          type=$(printf '%s' "$metadata" | jq -r .type)
+          expected_sha=$(printf '%s' "$metadata" | jq -r .sha)
+          if [[ "$type" != "file" || -z "$expected_sha" || "$expected_sha" == "null" ]]; then
+            echo "classify-dep-pr.sh metadata is invalid on $DEFAULT_BRANCH"
+            exit 1
+          fi
+          classifier="$RUNNER_TEMP/classify-dep-pr.sh"
+          printf '%s' "$metadata" | jq -r .content | base64 --decode > "$classifier"
+          size=$(wc -c < "$classifier")
+          if (( size == 0 || size > 65536 )); then
+            echo "classify-dep-pr.sh has unexpected size: $size"
+            exit 1
+          fi
+          actual_sha=$(git hash-object "$classifier")
+          if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "classify-dep-pr.sh integrity check failed"
+            exit 1
+          fi
 
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app_token
@@ -133,7 +156,7 @@ jobs:
               continue
             fi
 
-            classifier="$GITHUB_WORKSPACE/.github/scripts/classify-dep-pr.sh"
+            classifier="$RUNNER_TEMP/classify-dep-pr.sh"
             if [ ! -f "$classifier" ]; then
               echo "PR #$pr: classify-dep-pr.sh is missing on the default branch; holding"
               continue
@@ -265,11 +288,34 @@ jobs:
     concurrency:
       group: auto-merge-${{ github.repository }}-${{ matrix.item.pr }}
       cancel-in-progress: false
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.repository.default_branch }}
+      - name: Fetch trusted dependency classifier
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          encoded_branch=$(jq -rn --arg v "$DEFAULT_BRANCH" '$v | @uri')
+          metadata=$(gh api "repos/$REPO/contents/.github/scripts/classify-dep-pr.sh?ref=$encoded_branch")
+          type=$(printf '%s' "$metadata" | jq -r .type)
+          expected_sha=$(printf '%s' "$metadata" | jq -r .sha)
+          if [[ "$type" != "file" || -z "$expected_sha" || "$expected_sha" == "null" ]]; then
+            echo "classify-dep-pr.sh metadata is invalid on $DEFAULT_BRANCH"
+            exit 1
+          fi
+          classifier="$RUNNER_TEMP/classify-dep-pr.sh"
+          printf '%s' "$metadata" | jq -r .content | base64 --decode > "$classifier"
+          size=$(wc -c < "$classifier")
+          if (( size == 0 || size > 65536 )); then
+            echo "classify-dep-pr.sh has unexpected size: $size"
+            exit 1
+          fi
+          actual_sha=$(git hash-object "$classifier")
+          if [[ "$actual_sha" != "$expected_sha" ]]; then
+            echo "classify-dep-pr.sh integrity check failed"
+            exit 1
+          fi
 
       - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         id: app_token
@@ -338,7 +384,7 @@ jobs:
             echo "file list lookup failed; cannot classify, holding"
             exit 0
           fi
-          classifier="$GITHUB_WORKSPACE/.github/scripts/classify-dep-pr.sh"
+          classifier="$RUNNER_TEMP/classify-dep-pr.sh"
           if [ ! -f "$classifier" ]; then
             echo "classify-dep-pr.sh is missing on the default branch; refusing merge"
             exit 0
