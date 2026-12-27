@@ -10,7 +10,7 @@ jobs:
     if: >-
       (github.event_name != 'push' || github.ref_name == github.event.repository.default_branch) &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -64,7 +64,13 @@ jobs:
             build_script=$(printf '%s\n' $scripts | awk '/^build(:|$)/' | head -1)
             test_script=$(printf '%s\n' $scripts | awk '/^test(:|$)/' | head -1)
             [ -z "$build_script" ] || "$runner" run "$build_script"
-            [ -z "$test_script" ] || "$runner" run "$test_script"
+            if [ -n "$test_script" ]; then
+              test_cmd=$(node -e 'console.log((require("./package.json").scripts||{})[process.argv[1]]||"")' "$test_script")
+              case "$test_cmd" in
+                'echo "Error: no test specified" && exit 1') echo "::notice::$PWD: default npm placeholder test script; skipping" ;;
+                *) "$runner" run "$test_script" ;;
+              esac
+            fi
           }
 
           match_glob() {
