@@ -126,7 +126,7 @@ def authed_login() -> str | None:
 
 
 def list_repos(owner: str) -> list[dict]:
-    if not valid_owner(owner):
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", owner) is None:
         raise ValueError(f"invalid GitHub owner login: {owner!r}")
     proc = subprocess.run(
         [
