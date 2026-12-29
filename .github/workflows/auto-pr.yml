@@ -59,7 +59,7 @@ jobs:
         id: app_token
         if: steps.automation_skip.outputs.skip != 'true' && steps.existing_pr.outputs.number == ''
         with:
-          app-id: ${{ vars.LAB_AUTOMATION_APP_ID }}
+          client-id: ${{ vars.LAB_AUTOMATION_CLIENT_ID }}
           private-key: ${{ secrets.LAB_AUTOMATION_PRIVATE_KEY }}
           permission-contents: read
           permission-pull-requests: write
