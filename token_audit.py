@@ -64,9 +64,8 @@ TOKEN_LITERAL_RE = re.compile(
     r"sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,})"
 )
 SECRET_REF_RE = re.compile(r"\$\{\{\s*secrets\.([A-Za-z0-9_]+)\s*\}\}")
-LOCAL_KEY_RE = re.compile(
-    r"([A-Za-z0-9_]*(?:API_?KEY|TOKEN|SECRET)[A-Za-z0-9_]*)\s*[:=]", re.I
-)
+LOCAL_KEY_RE = re.compile(r"\b([A-Za-z0-9_]{2,128})\s*[:=]")
+LOCAL_SECRET_PART_RE = re.compile(r"(?:API_?KEY|TOKEN|SECRET)", re.I)
 LOCAL_CONFIG_GLOBS = [
     ".agents/**/*.json",
     ".agents/**/*.toml",
@@ -265,6 +264,8 @@ def audit_local_configs(rep: Report) -> None:
             except OSError:
                 continue
             for name in LOCAL_KEY_RE.findall(text):
+                if not LOCAL_SECRET_PART_RE.search(name):
+                    continue
                 key = (str(f), name.upper())
                 if key in seen:
                     continue

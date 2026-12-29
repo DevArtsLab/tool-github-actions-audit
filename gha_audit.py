@@ -126,6 +126,8 @@ def authed_login() -> str | None:
 
 
 def list_repos(owner: str) -> list[dict]:
+    if not valid_owner(owner):
+        raise ValueError(f"invalid GitHub owner login: {owner!r}")
     proc = subprocess.run(
         [
             "gh",
